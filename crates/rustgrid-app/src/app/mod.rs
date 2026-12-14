@@ -273,7 +273,8 @@ gpui::actions!(
         TreeOpen,
         TreeRename,
         TreeSelectAll,
-        TreeFocusSearch
+        TreeFocusSearch,
+        TreePaste
     ]
 );
 

@@ -34,8 +34,8 @@ use super::{
     SelectAllBackups, SelectAllOccurrences, SelectAllQueries, SelectAllStatusSql,
     SelectAllTransfers, SwapLineUp, TRANSFER_LIST_CONTEXT, TREE_CONTEXT, ToggleComment,
     TreeCollapse, TreeDown, TreeEnd, TreeExpand, TreeFocusSearch, TreeHome, TreeOpen, TreePageDown,
-    TreePageUp, TreeRename, TreeSelectAll, TreeUp, USER_LIST_CONTEXT, UndoDesign, UserFocusSearch,
-    WORKSPACE_CONTEXT,
+    TreePageUp, TreePaste, TreeRename, TreeSelectAll, TreeUp, USER_LIST_CONTEXT, UndoDesign,
+    UserFocusSearch, WORKSPACE_CONTEXT,
 };
 
 /// Where a command lives, for grouping the 快捷键 page.
@@ -235,6 +235,12 @@ pub(super) const COMMANDS: &[Command] = &[
         "keymap.tree.focus_search",
         &["secondary-f"],
         TreeFocusSearch
+    ),
+    tree_command!(
+        "tree.paste",
+        "keymap.tree.paste",
+        &["secondary-v"],
+        TreePaste
     ),
     object_command!("objects.up", "keymap.objects.up", &["up"], ObjectUp),
     object_command!("objects.down", "keymap.objects.down", &["down"], ObjectDown),

@@ -1327,6 +1327,52 @@ shadcn chrome described above. Implemented today:
     document stores. Search skips NULL, binary and pending-insert cells, is page-scoped, and
     case-insensitive matching follows the kit's ASCII-only rule.
 
+23. PostgreSQL extension management (`crates/rustgrid-postgresql/src/extension.rs` +
+    `app/extension_manager.rs`): a database's right-click menu offers 扩展管理 when the driver
+    advertises `DriverCapability::Extensions`. Extensions are database-scoped (never tree categories
+    under a schema); a separate OS window lists installed and available extensions
+    (`pg_available_extensions`, `pg_extension`), their versions (`pg_available_extension_versions`),
+    dependencies, owner, comment and valid update targets (`pg_extension_update_paths`, filtering
+    out empty paths). It installs (`SCHEMA`/`VERSION`/`CASCADE`/comment), updates, relocates
+    (relocatable only), edits the comment and drops (`CASCADE` confirm) through
+    `Connection::list_extensions` / `apply_extension` / `extension_sql`, so the driver owns all
+    SQL and the window shows the same script it executes. `CREATE EXTENSION ... CASCADE` only
+    exists on PostgreSQL 9.6+, so `Connection::supports_extension_cascade` hides that option on
+    9.3-9.5. A successful change reloads the extension list and refreshes the database's loaded
+    tables/routines/schemas; disconnecting closes the window. All strings live in the six locale
+    files; the ignored `manages_extensions_on_a_live_postgresql` test covers install, comment,
+    schema relocation, dependency install, update where supported, drop and errors.
+
+24. Spatial fields (`crates/rustgrid-core/src/spatial.rs` + `app/geometry_preview.rs`): drivers
+    decode geometry columns into readable WKT instead of raw bytes. `CellValue::Geometry { wkt,
+    srid }` carries the value; the grid shows its WKT. Double-click / Enter keeps entering the
+    in-place cell editor as before. The bottom 编辑 panel (`app/grid_value.rs`, F2 / the toolbar
+    and context menu 编辑 item) is a Navicat-style panel with 文本 / JSON / 十六进制 / 图像 / 图形
+    tabs for the selected cell: 文本 is the editable multi-line editor for long values (issue
+    #80), JSON pretty-prints and edits valid JSON (refusing to save invalid JSON), 十六进制 dumps
+    bytes as hex/ASCII, 图像 previews binary images, data URIs and SVG, and 图形 embeds the native
+    geometry plot with a 当前单元格 / 图层 switch: 当前单元格 shows the selected geometry with its
+    type/SRID, 交换 X/Y and 复制 WKT, while 图层 plots the current page (or a multi-row selection)
+    one colour per geometry column with a legend and feature/skip counts. There is no separate
+    geometry/layer preview dialog or context-menu entry. The plot draws through GPUI's path API
+    (point, line, polygon with holes, every Multi* and collections; no map tiles or WebView),
+    auto-fits the coordinates, and the 交换 X/Y switch turns on automatically when a geographic
+    SRID's coordinates clearly use MySQL/MariaDB's latitude/longitude order. The panel's top-right
+    has 保存 (Ctrl/⌘+S; stages and closes) and 关闭 (Esc; discards and closes) actions whose hover
+    tooltips show the shortcuts; F2 still toggles. The panel follows the grid cursor, stages
+    edits through the normal commit path, and stays read-only on non-editable grids. Supported
+    decoders:
+    MySQL/MariaDB's 4-byte SRID + WKB (5.7, 8.x, MariaDB 10/11), PostGIS EWKB (binary/hex text;
+    sqlx's `?` custom type OID falls back to hex EWKB), SQL Server's CLR `geometry`/`geography`
+    UDT bytes (version 1/2, Z/M, direct query results use `sys.dm_exec_describe_first_result_set`
+    to tell geometry from geography), and ClickHouse's JSON geo types. Any spatial-typed column
+    holding WKT/EWKT/hex EWKB text is previewable too, which covers SQLite WKT columns and ODBC
+    engines that return WKT text. `.sql` export and backup literals use the engine's constructor
+    (`ST_GeomFromText`, `ST_GeomFromEWKT`, `geometry::STGeomFromText`); SQLite blobs and Oracle
+    object types are not decoded. The ignored `live_spatial` tests exercise the matrix
+    (MySQL 5.7/8.0/8.4, MariaDB 10.6/11.4, PostGIS 12/15/17, SQL Server 2017/2019/2022,
+    ClickHouse 23.8/24.8/26.x).
+
 Still out of scope: engines other than MySQL, MariaDB, SQLite, SQL Server, PostgreSQL, Oracle,
 ClickHouse and Redis, and the disabled placeholder UI
 (the `Design/New/Delete Table` toolbar buttons and the query editor's `Query Builder`/`Snippets`
@@ -1570,6 +1616,18 @@ make more engines cheap later — do not build those features early.
   A **real** DBProxy lab (`tools/udal-lab/`, built from `gitee.com/teledb/teledb-dbproxy`) and the
   ignored `crates/rustgrid-mysql/tests/live_udal.rs` cover the proactive path against the actual
   server; the open-source DBProxy forbids every `CREATE`/`DROP` (`UDAL - CREATE command denied`).
+- **A MySQL-compatible server or account may have no usable `INFORMATION_SCHEMA`** (OceanBase/MyCat
+  style middlewares, some restricted cloud accounts). Such a server answers the catalog query with
+  `1049 Unknown database 'information_schema'` (or `1044`/`1109` naming it), and every table/view
+  list then failed (issue #91). `MysqlConnection` keeps a `catalog_via_show` flag, set by the first
+  such error, and reads the catalog with the classic `SHOW FULL TABLES` / `SHOW FULL COLUMNS` /
+  `SHOW TABLE STATUS` / `SHOW … STATUS` / `SHOW CREATE DATABASE` statements instead — the same
+  statements Navicat uses. It is independent of `text_protocol` (such a server still prepares user
+  tables), and `crates/rustgrid-mysql/tests/mysql_compatibility.rs` has a fixture for it. The
+  routine/view designers keep `SHOW CREATE`, and their optional `information_schema` metadata
+  lookups no longer fail the whole editor. `tools/information-schema-proxy/proxy.js` forwards a
+  real MySQL but answers every `information_schema` statement with `1049`, so the UI can be
+  exercised against it.
 - Grid writes identify a row by its primary key, falling back to **every column** when the table
   has no primary key (`GridState` column `primary_key` flags). Key values are
   `Option<String>` (`CellValue::as_edit_value`): `None` is SQL `NULL` and must render `IS NULL`,

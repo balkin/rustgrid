@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 const CURRENT_VERSION: u32 = 2;
 const PROFILES_FILE: &str = "connections.json";
-const SETTINGS_VERSION: u32 = 20;
+const SETTINGS_VERSION: u32 = 21;
 const SETTINGS_FILE: &str = "settings.json";
 /// The settings version that introduced 保留对象搜索 as a deliberate choice. Files written before
 /// it kept the old `false` default, so loading turns the switch on once; a file that version or
@@ -255,6 +255,18 @@ pub struct FieldLayout {
     pub hidden: Vec<String>,
 }
 
+/// The main window's saved geometry in logical pixels. `maximized` remembers that the window was
+/// maximized when it was closed; its bounds are then the restore size to use when it is unmaximized.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 /// One group in the connection tree. Groups nest: a group's `children` may hold both nested groups
 /// and connections (referenced by their `ConnectionProfile::id`). Group names are not required to be
 /// unique, so the numeric `id` is what identifies a group.
@@ -384,6 +396,10 @@ struct SettingsFile {
     /// Where the updater checks and downloads from (`"github"` or `"cnb"`).
     #[serde(default)]
     update_source: UpdateSource,
+    /// The main window's last saved geometry, restored when `restore_session` is on; absent when
+    /// never saved or startup restore is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_geometry: Option<WindowGeometry>,
     /// Version 11's 运行 keystroke. Read so an upgrade keeps it (folded into `shortcuts`), never
     /// written.
     #[serde(default, skip_serializing)]
@@ -535,6 +551,9 @@ pub struct AppSettings {
     /// Where the updater checks for and downloads a new release: GitHub (canonical) or CNB (the
     /// mirror for networks that cannot reach GitHub reliably).
     pub update_source: UpdateSource,
+    /// The main window's last saved geometry, restored as part of 启动时恢复 (`restore_session`);
+    /// `None` when never saved or startup restore is off.
+    pub window_geometry: Option<WindowGeometry>,
 }
 
 impl Default for AppSettings {
@@ -573,6 +592,7 @@ impl Default for AppSettings {
             max_statements_per_run: DEFAULT_MAX_STATEMENTS,
             stop_on_error: false,
             update_source: UpdateSource::default(),
+            window_geometry: None,
         }
     }
 }
@@ -1025,6 +1045,7 @@ impl ConfigStore {
             max_statements_per_run: file.max_statements_per_run,
             stop_on_error: file.stop_on_error,
             update_source: file.update_source,
+            window_geometry: file.window_geometry,
         })
     }
 
@@ -1065,6 +1086,7 @@ impl ConfigStore {
             max_statements_per_run: settings.max_statements_per_run,
             stop_on_error: settings.stop_on_error,
             update_source: settings.update_source,
+            window_geometry: settings.window_geometry,
             run_shortcut: None,
             run_selected_shortcut: None,
         };
@@ -1553,6 +1575,38 @@ mod tests {
         assert_eq!(chosen.update_source.value(), "cnb");
         assert_eq!(UpdateSource::from_value("cnb"), UpdateSource::Cnb);
         assert_eq!(UpdateSource::from_value("nonsense"), UpdateSource::Github);
+    }
+
+    #[test]
+    fn window_geometry_round_trips_in_settings() {
+        // Older files load with no saved geometry, so the default centered window stays.
+        let older: SettingsFile = serde_json::from_str(r#"{ "version": 20 }"#).expect("parse v20");
+        assert!(older.window_geometry.is_none());
+
+        let geometry = WindowGeometry {
+            x: -1280.0,
+            y: 32.0,
+            width: 1440.0,
+            height: 900.0,
+            maximized: true,
+        };
+        let dir = temp_dir("window-geometry");
+        let store = ConfigStore::with_root(&dir);
+        let mut settings = AppSettings {
+            window_geometry: Some(geometry),
+            ..AppSettings::default()
+        };
+        store.save_settings(&settings).expect("save settings");
+        let loaded = store.load_settings().expect("load settings");
+        assert_eq!(loaded.window_geometry, Some(geometry));
+
+        settings.window_geometry = None;
+        store
+            .save_settings(&settings)
+            .expect("save without geometry");
+        let loaded = store.load_settings().expect("load without geometry");
+        assert_eq!(loaded.window_geometry, None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn temp_dir(name: &str) -> PathBuf {

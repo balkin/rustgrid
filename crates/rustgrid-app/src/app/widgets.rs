@@ -533,6 +533,16 @@ impl AppView {
                         }),
                     ));
                 }
+                if self.driver_supports(ci, DriverCapability::Extensions) {
+                    items = items.child(self.context_item(
+                        "db-extensions",
+                        t!("database.extensions").to_string(),
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.open_extension_manager(ci, di, cx);
+                        }),
+                    ));
+                }
                 items = items
                     .child(self.context_item(
                         "db-remark",
@@ -1612,6 +1622,7 @@ impl AppView {
                         )
                     };
                     let for_filter = grid.clone();
+                    let for_editor = grid.clone();
                     let for_delete = grid.clone();
                     let for_duplicate = grid.clone();
                     let for_copy = grid.clone();
@@ -1638,6 +1649,24 @@ impl AppView {
                             ))
                             .child(PopupMenuItem::separator());
                     }
+                    items = items.child(if has_selection {
+                        self.context_item(
+                            "grid-ctx-cell-editor",
+                            t!("grid.cell_editor").to_string(),
+                            cx.listener(move |this, _event, window, cx| {
+                                this.context_menu = None;
+                                for_editor
+                                    .update(cx, |grid, cx| grid.open_value_editor(window, cx));
+                                cx.notify();
+                            }),
+                        )
+                    } else {
+                        self.context_item_disabled(
+                            "grid-ctx-cell-editor",
+                            t!("grid.cell_editor").to_string(),
+                        )
+                    });
+                    items = items.child(PopupMenuItem::separator());
                     items = items.child(if deletable {
                         self.context_item(
                             "grid-ctx-delete",

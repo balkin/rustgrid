@@ -11,8 +11,8 @@ use rustgrid_core::{
     ObjectPrivilegeRow, PageRequest, PrivilegeCatalog, QueryResult, Result, RoutineDetails,
     RoutineEdit, RoutineInfo, RoutineKind, RowInsert, RowUpdate, ScriptSession, TableInfo,
     TableOptions, TablePage, TableSchema, TableStatus, TriggerDef, UserAccount, UserDetails,
-    UserEdit, ViewDetails, ViewEdit, format_member_list, is_member_list_type, is_numeric_type,
-    parse_member_list,
+    UserEdit, ViewDetails, ViewEdit, format_member_list, is_member_list_type, is_numeric_literal,
+    is_numeric_type, parse_member_list,
 };
 use sqlx::mysql::{MySqlColumn, MySqlRow};
 use sqlx::{
@@ -46,6 +46,13 @@ pub struct MysqlConnection {
     /// `information_schema` query. Once seen, every database-scoped statement selects its
     /// database on the session first (`USE`).
     needs_database: Arc<AtomicBool>,
+    /// `true` once a catalog query was rejected because the server (or the account) has no usable
+    /// `INFORMATION_SCHEMA`: MySQL-compatible middlewares such as OceanBase/MyCat and a few
+    /// restricted cloud accounts answer `1049 Unknown database 'information_schema'` (issue #91).
+    /// Every catalog read then uses the classic `SHOW` statements, exactly as Navicat browses the
+    /// same server. It is independent of [`Self::text_protocol`]: such a server still accepts
+    /// prepared statements for user tables.
+    catalog_via_show: AtomicBool,
     /// The tunnel forwarding this connection, kept alive for as long as the connection is.
     _tunnel: Option<rustgrid_tunnel::Tunnel>,
 }
@@ -65,6 +72,7 @@ impl MysqlConnection {
             referential_constraints: AtomicBool::new(true),
             text_protocol,
             needs_database,
+            catalog_via_show: AtomicBool::new(false),
             _tunnel: tunnel,
         }
     }
@@ -95,6 +103,27 @@ impl MysqlConnection {
 
     fn mark_needs_database(&self) {
         self.needs_database.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this session already met a server that cannot read `INFORMATION_SCHEMA` for the
+    /// logged-in account: every catalog read then uses `SHOW` (issue #91).
+    fn catalog_via_show(&self) -> bool {
+        self.catalog_via_show.load(Ordering::Relaxed)
+    }
+
+    fn mark_catalog_via_show(&self) {
+        self.catalog_via_show.store(true, Ordering::Relaxed);
+    }
+
+    /// Remember a rejected `information_schema` catalog query and report whether the caller should
+    /// retry it with a `SHOW` statement.
+    fn note_information_schema_error(&self, error: &sqlx::Error) -> bool {
+        if is_information_schema_error(error) {
+            self.mark_catalog_via_show();
+            true
+        } else {
+            false
+        }
     }
 
     /// Acquire one pooled connection for an operation on `database`, selecting the database first
@@ -392,13 +421,12 @@ impl MysqlConnection {
         &self,
         connection: &mut MySqlConnection,
         sql: String,
-        binds: &[String],
+        binds: &[BoundValue<'_>],
     ) -> Result<u64> {
         let row = if self.text_protocol() {
             // A proxy that rejected the catalog's prepared statements rejects every
             // COM_STMT_PREPARE, so the count runs as one text statement.
-            let values: Vec<BoundValue> = binds.iter().map(|bind| BoundValue::Text(bind)).collect();
-            let sql = text_statement(&sql, &values);
+            let sql = text_statement(&sql, binds);
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
                 .fetch_one(&mut *connection)
                 .await
@@ -406,7 +434,12 @@ impl MysqlConnection {
         } else {
             let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
             for bind in binds {
-                query = query.bind(bind);
+                match bind {
+                    BoundValue::Text(value) | BoundValue::Numeric(value) => {
+                        query = query.bind(*value);
+                    }
+                    BoundValue::Number(value) => query = query.bind(*value),
+                }
             }
             query
                 .fetch_one(&mut *connection)
@@ -750,6 +783,15 @@ impl MysqlConnection {
             });
         }
 
+        self.database_options_via_show(connection, name).await
+    }
+
+    /// The settings through `SHOW CREATE DATABASE`, the only catalog-free source for them.
+    async fn database_options_via_show(
+        &self,
+        connection: &mut MySqlConnection,
+        name: &str,
+    ) -> Result<DatabaseOptions> {
         let sql = format!("SHOW CREATE DATABASE {}", quote_identifier(name));
         let rows = self.text_rows(connection, name, sql).await?;
         let Some(row) = rows.first() else {
@@ -757,6 +799,71 @@ impl MysqlConnection {
         };
         let ddl = column_text(row, &["Create Database", "Create database"]).unwrap_or_default();
         Ok(database_options_from_ddl(&ddl))
+    }
+
+    /// The session count through `SHOW PROCESSLIST`, which a server without a usable
+    /// `INFORMATION_SCHEMA` still answers.
+    async fn session_count_via_show(&self, connection: &mut MySqlConnection) -> Result<u64> {
+        let rows = sqlx::raw_sql("SHOW PROCESSLIST")
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(map_query_error)?;
+        Ok(rows.len() as u64)
+    }
+
+    /// The character-set names through `SHOW CHARACTER SET` (no `INFORMATION_SCHEMA` needed).
+    async fn character_sets_via_show(&self) -> Result<Vec<String>> {
+        let rows = sqlx::raw_sql("SHOW CHARACTER SET")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_query_error)?;
+        let mut names: Vec<String> = rows
+            .iter()
+            .filter_map(|row| row.try_get::<String, _>(0).ok())
+            .collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        Ok(names)
+    }
+
+    /// The collation names through `SHOW COLLATION` (no `INFORMATION_SCHEMA` needed).
+    async fn collations_via_show(&self) -> Result<Vec<String>> {
+        let rows = sqlx::raw_sql("SHOW COLLATION")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_query_error)?;
+        let mut names: Vec<String> = rows
+            .iter()
+            .filter_map(|row| row.try_get::<String, _>(0).ok())
+            .collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        Ok(names)
+    }
+
+    /// Routine names through the `SHOW ... STATUS` commands, which proxies and servers without a
+    /// usable `INFORMATION_SCHEMA` still answer (Navicat's identifier cache uses them too).
+    async fn routine_names_via_show(&self, database: &str) -> Result<Vec<String>> {
+        let mut names = self
+            .show_status_names(
+                &format!(
+                    "SHOW FUNCTION STATUS WHERE Db = {}",
+                    quote_literal(database)
+                ),
+                database,
+            )
+            .await?;
+        names.extend(
+            self.show_status_names(
+                &format!(
+                    "SHOW PROCEDURE STATUS WHERE Db = {}",
+                    quote_literal(database)
+                ),
+                database,
+            )
+            .await?,
+        );
+        names.sort_by_key(|name| name.to_lowercase());
+        names.dedup();
+        Ok(names)
     }
 }
 
@@ -823,7 +930,7 @@ impl Connection for MysqlConnection {
 
     async fn list_tables(&self, database: &str) -> Result<Vec<TableInfo>> {
         let mut connection = self.database_connection(database).await?;
-        if self.text_protocol() {
+        if self.text_protocol() || self.catalog_via_show() {
             return self.list_tables_via_show(&mut connection, database).await;
         }
 
@@ -843,6 +950,9 @@ impl Connection for MysqlConnection {
             .await;
         let rows = match rows {
             Ok(rows) => rows,
+            Err(error) if self.note_information_schema_error(&error) => {
+                return self.list_tables_via_show(&mut connection, database).await;
+            }
             Err(error) if is_prepare_fallback_error(&error) => {
                 self.mark_text_protocol_for(&error);
                 connection
@@ -875,7 +985,7 @@ impl Connection for MysqlConnection {
 
     async fn columns(&self, database: &str, table: &str) -> Result<Vec<ColumnInfo>> {
         let mut connection = self.database_connection(database).await?;
-        if self.text_protocol() {
+        if self.text_protocol() || self.catalog_via_show() {
             return self
                 .columns_via_show(&mut connection, database, table)
                 .await;
@@ -900,6 +1010,11 @@ impl Connection for MysqlConnection {
             .await;
         let rows = match rows {
             Ok(rows) => rows,
+            Err(error) if self.note_information_schema_error(&error) => {
+                return self
+                    .columns_via_show(&mut connection, database, table)
+                    .await;
+            }
             Err(error) if is_prepare_fallback_error(&error) => {
                 self.mark_text_protocol_for(&error);
                 connection
@@ -956,7 +1071,8 @@ impl Connection for MysqlConnection {
         let mut connection = self.database_connection(database).await?;
         let qualified = self.table_ref(database, table);
 
-        let (where_clause, binds) = filter_clause(&page.filter);
+        let (where_clause, binds) = filter_clause_with(&page.filter, &columns);
+        let count_values: Vec<BoundValue> = binds.iter().map(FilterBind::bound).collect();
 
         let total_rows = if page.skip_total {
             None
@@ -964,7 +1080,7 @@ impl Connection for MysqlConnection {
             self.scalar_u64(
                 &mut connection,
                 format!("SELECT COUNT(*) FROM {qualified}{where_clause}"),
-                &binds,
+                &count_values,
             )
             .await
             .ok()
@@ -994,8 +1110,7 @@ impl Connection for MysqlConnection {
         let rows = if self.text_protocol() {
             // The same proxy restriction: every bound statement becomes one text statement with
             // the page's filter values and LIMIT/OFFSET inlined.
-            let mut values: Vec<BoundValue> =
-                binds.iter().map(|bind| BoundValue::Text(bind)).collect();
+            let mut values: Vec<BoundValue> = binds.iter().map(FilterBind::bound).collect();
             if !starrocks {
                 values.push(BoundValue::Number(page.page_size as i64));
                 values.push(BoundValue::Number(page.offset() as i64));
@@ -1008,7 +1123,7 @@ impl Connection for MysqlConnection {
         } else {
             let mut query = sqlx::query(sqlx::AssertSqlSafe(page_sql));
             for bind in &binds {
-                query = query.bind(bind);
+                query = query.bind(bind.value.clone());
             }
             if !starrocks {
                 query = query.bind(page.page_size as i64).bind(page.offset() as i64);
@@ -1049,13 +1164,19 @@ impl Connection for MysqlConnection {
         filter: &[FilterNode],
     ) -> Result<Option<u64>> {
         let qualified = self.table_ref(database, table);
-        let (where_clause, binds) = filter_clause(filter);
+        let (where_clause, binds) = if filter.is_empty() {
+            (String::new(), Vec::new())
+        } else {
+            let columns = self.columns(database, table).await?;
+            filter_clause_with(filter, &columns)
+        };
+        let values: Vec<BoundValue> = binds.iter().map(FilterBind::bound).collect();
         let mut connection = self.database_connection(database).await?;
         let total = self
             .scalar_u64(
                 &mut connection,
                 format!("SELECT COUNT(*) FROM {qualified}{where_clause}"),
-                &binds,
+                &values,
             )
             .await?;
         Ok(Some(total))
@@ -1412,6 +1533,9 @@ impl Connection for MysqlConnection {
         if self.needs_database() {
             return self.database_options_via_text(&mut connection, name).await;
         }
+        if self.catalog_via_show() {
+            return self.database_options_via_show(&mut connection, name).await;
+        }
         let row = if self.text_protocol() {
             let sql = text_statement(
                 "SELECT default_character_set_name, default_collation_name \
@@ -1419,7 +1543,14 @@ impl Connection for MysqlConnection {
                  WHERE schema_name = ?",
                 &[BoundValue::Text(name)],
             );
-            self.text_rows(&mut connection, name, sql).await?
+            match self.text_rows(&mut connection, name, sql).await {
+                Ok(rows) => rows,
+                Err(error) if is_information_schema_text_error(&error) => {
+                    self.mark_catalog_via_show();
+                    return self.database_options_via_show(&mut connection, name).await;
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             match self
                 .prepared_rows(
@@ -1434,6 +1565,9 @@ impl Connection for MysqlConnection {
                 .await
             {
                 Ok(rows) => rows,
+                Err(error) if self.note_information_schema_error(&error) => {
+                    return self.database_options_via_show(&mut connection, name).await;
+                }
                 Err(error) if is_prepare_fallback_error(&error) => {
                     self.mark_text_protocol_for(&error);
                     return self.database_options_via_text(&mut connection, name).await;
@@ -1465,12 +1599,24 @@ impl Connection for MysqlConnection {
 
     async fn session_count(&self) -> Result<u64> {
         let mut connection = self.pool.acquire().await.map_err(map_query_error)?;
-        self.scalar_u64(
-            &mut connection,
-            "SELECT COUNT(*) FROM information_schema.PROCESSLIST".to_string(),
-            &[],
-        )
-        .await
+        if self.catalog_via_show() {
+            return self.session_count_via_show(&mut connection).await;
+        }
+        let count = self
+            .scalar_u64(
+                &mut connection,
+                "SELECT COUNT(*) FROM information_schema.PROCESSLIST".to_string(),
+                &[],
+            )
+            .await;
+        match count {
+            Ok(count) => Ok(count),
+            Err(error) if is_information_schema_text_error(&error) => {
+                self.mark_catalog_via_show();
+                self.session_count_via_show(&mut connection).await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn table_status(&self, database: &str, table: &str) -> Result<TableStatus> {
@@ -1492,7 +1638,7 @@ impl Connection for MysqlConnection {
 
     async fn table_statuses(&self, database: &str) -> Result<Vec<(String, TableStatus)>> {
         let mut connection = self.database_connection(database).await?;
-        let mut statuses = if self.text_protocol() {
+        let mut statuses = if self.text_protocol() || self.catalog_via_show() {
             self.table_statuses_via_show(&mut connection, database)
                 .await?
         } else {
@@ -1501,6 +1647,10 @@ impl Connection for MysqlConnection {
                 .await
             {
                 Ok(statuses) => statuses,
+                Err(error) if self.note_information_schema_error(&error) => {
+                    self.table_statuses_via_show(&mut connection, database)
+                        .await?
+                }
                 Err(error) if is_prepare_fallback_error(&error) => {
                     self.mark_text_protocol_for(&error);
                     connection
@@ -1567,6 +1717,9 @@ impl Connection for MysqlConnection {
     }
 
     async fn character_sets(&self) -> Result<Vec<String>> {
+        if self.catalog_via_show() {
+            return self.character_sets_via_show().await;
+        }
         // No parameters: use the text protocol. `sqlx::query` intends to prepare even when
         // nothing is bound, and OceanBase 3.x refuses server-side prepares by default
         // (issue #62).
@@ -1576,7 +1729,16 @@ impl Connection for MysqlConnection {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(map_query_error)?;
+        .map_err(map_query_error);
+
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) if is_information_schema_text_error(&error) => {
+                self.mark_catalog_via_show();
+                return self.character_sets_via_show().await;
+            }
+            Err(error) => return Err(error),
+        };
 
         rows.iter()
             .map(|row| row.try_get(0).map_err(map_query_error))
@@ -1584,6 +1746,9 @@ impl Connection for MysqlConnection {
     }
 
     async fn collations(&self) -> Result<Vec<String>> {
+        if self.catalog_via_show() {
+            return self.collations_via_show().await;
+        }
         // No parameters: use the text protocol, like `character_sets` (issue #62).
         let rows = sqlx::raw_sql(
             "SELECT collation_name FROM information_schema.collations \
@@ -1591,7 +1756,16 @@ impl Connection for MysqlConnection {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(map_query_error)?;
+        .map_err(map_query_error);
+
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) if is_information_schema_text_error(&error) => {
+                self.mark_catalog_via_show();
+                return self.collations_via_show().await;
+            }
+            Err(error) => return Err(error),
+        };
 
         rows.iter()
             .map(|row| row.try_get(0).map_err(map_query_error))
@@ -1633,42 +1807,28 @@ impl Connection for MysqlConnection {
     }
 
     async fn list_routines(&self, database: &str) -> Result<Vec<String>> {
-        if self.needs_database() {
-            // Navicat's identifier cache uses the status commands for routines on a proxy; the
-            // `information_schema` path can be rewritten to `<database>.routines` (3013).
-            let mut names = self
-                .show_status_names(
-                    &format!(
-                        "SHOW FUNCTION STATUS WHERE Db = {}",
-                        quote_literal(database)
-                    ),
-                    database,
-                )
-                .await?;
-            names.extend(
-                self.show_status_names(
-                    &format!(
-                        "SHOW PROCEDURE STATUS WHERE Db = {}",
-                        quote_literal(database)
-                    ),
-                    database,
-                )
-                .await?,
-            );
-            names.sort_by_key(|name| name.to_lowercase());
-            names.dedup();
-            return Ok(names);
+        if self.needs_database() || self.catalog_via_show() {
+            return self.routine_names_via_show(database).await;
         }
-        self.catalog_names(
-            "SELECT routine_name FROM information_schema.routines WHERE routine_schema = ?",
-            "routine_name",
-            database,
-        )
-        .await
+        match self
+            .catalog_names(
+                "SELECT routine_name FROM information_schema.routines WHERE routine_schema = ?",
+                "routine_name",
+                database,
+            )
+            .await
+        {
+            Ok(names) => Ok(names),
+            Err(error) if is_information_schema_text_error(&error) => {
+                self.mark_catalog_via_show();
+                self.routine_names_via_show(database).await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn list_events(&self, database: &str) -> Result<Vec<String>> {
-        if self.needs_database() {
+        if self.needs_database() || self.catalog_via_show() {
             return self
                 .show_status_names(
                     &format!("SHOW EVENTS WHERE Db = {}", quote_literal(database)),
@@ -1676,12 +1836,25 @@ impl Connection for MysqlConnection {
                 )
                 .await;
         }
-        self.catalog_names(
-            "SELECT event_name FROM information_schema.events WHERE event_schema = ?",
-            "event_name",
-            database,
-        )
-        .await
+        match self
+            .catalog_names(
+                "SELECT event_name FROM information_schema.events WHERE event_schema = ?",
+                "event_name",
+                database,
+            )
+            .await
+        {
+            Ok(names) => Ok(names),
+            Err(error) if is_information_schema_text_error(&error) => {
+                self.mark_catalog_via_show();
+                self.show_status_names(
+                    &format!("SHOW EVENTS WHERE Db = {}", quote_literal(database)),
+                    database,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn backup_object_metadata(
@@ -1697,31 +1870,19 @@ impl Connection for MysqlConnection {
                 format!("DROP VIEW IF EXISTS {}", quote_identifier(name)),
             ),
             BackupObjectKind::Function => {
-                let mut connection = self.database_connection(database).await?;
-                let routine_type: Option<String> = self
-                    .prepared_rows(
-                        &mut connection,
-                        database,
-                        "SELECT routine_type FROM information_schema.routines \
-                         WHERE routine_schema = ? AND routine_name = ?",
-                        &[database, name],
-                        true,
-                    )
-                    .await
-                    .map_err(map_query_error)?
-                    .into_iter()
-                    .next()
-                    .and_then(|row| row.try_get(0).ok());
-                let verb = if routine_type
-                    .as_deref()
-                    .is_some_and(|value| value.eq_ignore_ascii_case("PROCEDURE"))
-                {
-                    "PROCEDURE"
-                } else {
-                    "FUNCTION"
+                // `SHOW CREATE FUNCTION` names a procedure with 1305, so probing it first also
+                // works on a server without a usable `INFORMATION_SCHEMA` (issue #91).
+                let (verb, ddl) = match self.show_create(database, name, "FUNCTION").await {
+                    Ok(ddl) => ("FUNCTION", ddl),
+                    Err(function_error) => {
+                        match self.show_create(database, name, "PROCEDURE").await {
+                            Ok(ddl) => ("PROCEDURE", ddl),
+                            Err(_) => return Err(function_error),
+                        }
+                    }
                 };
                 (
-                    self.show_create(database, name, verb).await?,
+                    ddl,
                     format!("DROP {verb} IF EXISTS {}", quote_identifier(name)),
                 )
             }
@@ -1803,7 +1964,7 @@ impl Connection for MysqlConnection {
     }
 
     async fn table_schema(&self, database: &str, table: &str) -> Result<TableSchema> {
-        if self.needs_database() {
+        if self.needs_database() || self.catalog_via_show() {
             return self.table_schema_via_show(database, table).await;
         }
         let mut connection = self.database_connection(database).await?;
@@ -1826,8 +1987,18 @@ impl Connection for MysqlConnection {
                     self.generation_expression.store(false, Ordering::Relaxed);
                     rows
                 }
+                Err(error) if is_information_schema_text_error(&error) => {
+                    self.mark_catalog_via_show();
+                    return self.table_schema_via_show(database, table).await;
+                }
                 Err(_) => return Err(error),
             },
+            // Some servers expose no usable `INFORMATION_SCHEMA` at all: read the schema through
+            // `SHOW FULL COLUMNS` / `SHOW INDEX` / `SHOW TABLE STATUS` instead (issue #91).
+            Err(error) if is_information_schema_text_error(&error) => {
+                self.mark_catalog_via_show();
+                return self.table_schema_via_show(database, table).await;
+            }
             Err(error) => return Err(error),
         };
 
@@ -2318,7 +2489,17 @@ impl Connection for MysqlConnection {
     }
 
     async fn list_routine_infos(&self, database: &str) -> Result<Vec<RoutineInfo>> {
-        crate::routine::list_routine_infos(&self.pool, database, self.text_protocol()).await
+        if self.catalog_via_show() {
+            return crate::routine::list_routine_infos_via_show(&self.pool, database).await;
+        }
+        match crate::routine::list_routine_infos(&self.pool, database, self.text_protocol()).await {
+            Ok(infos) => Ok(infos),
+            Err(error) if is_information_schema_text_error(&error) => {
+                self.mark_catalog_via_show();
+                crate::routine::list_routine_infos_via_show(&self.pool, database).await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn routine_details(
@@ -3520,6 +3701,7 @@ fn render_literal(value: &CellValue, column_type: &str) -> String {
                 .iter()
                 .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte)),
             CellValue::Text(text) => text.parse().unwrap_or(0),
+            CellValue::Geometry { .. } => 0,
         };
         return format!("b'{bits:b}'");
     }
@@ -3545,6 +3727,10 @@ fn render_literal(value: &CellValue, column_type: &str) -> String {
             }
             hex
         }
+        CellValue::Geometry { wkt, srid } => match srid {
+            Some(srid) => format!("ST_GeomFromText({}, {srid})", quote_mysql_string(wkt)),
+            None => format!("ST_GeomFromText({})", quote_mysql_string(wkt)),
+        },
     }
 }
 
@@ -3584,6 +3770,9 @@ fn quote_mysql_string(value: &str) -> String {
 /// renders it as a literal.
 pub(crate) enum BoundValue<'a> {
     Text(&'a str),
+    /// A value compared with a numeric column: written as a bare numeric literal in text SQL when
+    /// it is one, otherwise as an ordinary string literal.
+    Numeric(&'a str),
     Number(i64),
 }
 
@@ -3591,25 +3780,67 @@ impl BoundValue<'_> {
     fn literal(&self) -> String {
         match self {
             Self::Text(value) => bound_text_literal(value),
+            Self::Numeric(value) => {
+                if is_numeric_literal(value) {
+                    value.trim().to_string()
+                } else {
+                    bound_text_literal(value)
+                }
+            }
             Self::Number(value) => value.to_string(),
         }
     }
 }
 
-/// A bound string as a text-protocol literal. A UTF-8 hex literal with a charset introducer is
-/// valid whatever the server's `sql_mode` says about quotes and backslashes, and behaves like the
-/// bound string it replaces (a non-binary string in the connection's utf8mb4 charset).
-fn bound_text_literal(value: &str) -> String {
-    use std::fmt::Write as _;
+/// A bound value in a generated statement as the text protocol sees it: a comparison against a
+/// numeric column can be written as a bare number, while every other value is a standard quoted
+/// SQL string literal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FilterBind {
+    pub value: String,
+    pub numeric: bool,
+}
 
-    if value.is_empty() {
-        return "''".to_string();
+impl FilterBind {
+    fn text(value: String) -> Self {
+        Self {
+            value,
+            numeric: false,
+        }
     }
-    let mut out = String::with_capacity(value.len() * 2 + 10);
-    out.push_str("_utf8mb4 0x");
-    for byte in value.as_bytes() {
-        let _ = write!(out, "{byte:02x}");
+
+    fn column(value: String, numeric: bool) -> Self {
+        Self { value, numeric }
     }
+
+    fn bound(&self) -> BoundValue<'_> {
+        if self.numeric {
+            BoundValue::Numeric(&self.value)
+        } else {
+            BoundValue::Text(&self.value)
+        }
+    }
+}
+
+/// A bound value as a standard single-quoted SQL literal for the text protocol. Single quotes use
+/// SQL's doubled form (valid under `NO_BACKSLASH_ESCAPES` too), while backslashes and control
+/// characters use MySQL's standard escapes for the default mode.
+fn bound_text_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for character in value.chars() {
+        match character {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            '\0' => out.push_str("\\0"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{1a}' => out.push_str("\\Z"),
+            _ => out.push(character),
+        }
+    }
+    out.push('\'');
     out
 }
 
@@ -3683,9 +3914,17 @@ fn order_clause(page: &PageRequest) -> String {
 
 /// Build the ` WHERE ...` fragment for a page request's filter tree, together with the values to
 /// bind in placeholder order.
+#[cfg(test)]
 fn filter_clause(filter: &[FilterNode]) -> (String, Vec<String>) {
-    let mut binds: Vec<String> = Vec::new();
-    match filter_fragment(filter, &mut binds) {
+    let (clause, binds) = filter_clause_with(filter, &[]);
+    (clause, binds.into_iter().map(|bind| bind.value).collect())
+}
+
+/// The `WHERE` fragment for a filter tree with the table's columns, so each comparison knows whether
+/// it targets a numeric column and can be written as a bare number in a text-protocol statement.
+fn filter_clause_with(filter: &[FilterNode], columns: &[ColumnInfo]) -> (String, Vec<FilterBind>) {
+    let mut binds: Vec<FilterBind> = Vec::new();
+    match filter_fragment(filter, columns, &mut binds) {
         Some(expr) => (format!(" WHERE {expr}"), binds),
         None => (String::new(), Vec::new()),
     }
@@ -3693,17 +3932,22 @@ fn filter_clause(filter: &[FilterNode]) -> (String, Vec<String>) {
 
 /// Render one sibling list as an `AND`/`OR` joined expression, or `None` when nothing enabled is
 /// left to filter on. Binds are appended in placeholder order; a skipped node never adds any.
-fn filter_fragment(filter: &[FilterNode], binds: &mut Vec<String>) -> Option<String> {
+fn filter_fragment(
+    filter: &[FilterNode],
+    columns: &[ColumnInfo],
+    binds: &mut Vec<FilterBind>,
+) -> Option<String> {
     let mut clauses: Vec<String> = Vec::new();
 
     for node in filter {
         let piece = match node {
-            FilterNode::Condition(condition) => condition_piece(condition, binds),
+            FilterNode::Condition(condition) => condition_piece(condition, columns, binds),
             FilterNode::Group(group) => {
                 if !group.enabled {
                     None
                 } else {
-                    filter_fragment(&group.children, binds).map(|inner| format!("({inner})"))
+                    filter_fragment(&group.children, columns, binds)
+                        .map(|inner| format!("({inner})"))
                 }
             }
         };
@@ -3727,7 +3971,11 @@ fn filter_fragment(filter: &[FilterNode], binds: &mut Vec<String>) -> Option<Str
 
 /// Render a single condition, or `None` when it is disabled/incomplete (in which case nothing is
 /// bound either).
-fn condition_piece(condition: &FilterCondition, binds: &mut Vec<String>) -> Option<String> {
+fn condition_piece(
+    condition: &FilterCondition,
+    columns: &[ColumnInfo],
+    binds: &mut Vec<FilterBind>,
+) -> Option<String> {
     if !condition.enabled || condition.column.is_empty() {
         return None;
     }
@@ -3740,53 +3988,57 @@ fn condition_piece(condition: &FilterCondition, binds: &mut Vec<String>) -> Opti
     }
 
     let column = quote_identifier(&condition.column);
+    let numeric = columns
+        .iter()
+        .find(|column| column.name.eq_ignore_ascii_case(&condition.column))
+        .is_some_and(|column| is_numeric_type(&column.data_type));
     let piece = match operator {
         FilterOperator::Equal => {
-            binds.push(condition.value.clone());
+            binds.push(FilterBind::column(condition.value.clone(), numeric));
             format!("{column} = ?")
         }
         FilterOperator::NotEqual => {
-            binds.push(condition.value.clone());
+            binds.push(FilterBind::column(condition.value.clone(), numeric));
             format!("{column} <> ?")
         }
         FilterOperator::LessThan => {
-            binds.push(condition.value.clone());
+            binds.push(FilterBind::column(condition.value.clone(), numeric));
             format!("{column} < ?")
         }
         FilterOperator::LessOrEqual => {
-            binds.push(condition.value.clone());
+            binds.push(FilterBind::column(condition.value.clone(), numeric));
             format!("{column} <= ?")
         }
         FilterOperator::GreaterThan => {
-            binds.push(condition.value.clone());
+            binds.push(FilterBind::column(condition.value.clone(), numeric));
             format!("{column} > ?")
         }
         FilterOperator::GreaterOrEqual => {
-            binds.push(condition.value.clone());
+            binds.push(FilterBind::column(condition.value.clone(), numeric));
             format!("{column} >= ?")
         }
         FilterOperator::Contains => {
-            binds.push(format!("%{}%", condition.value));
+            binds.push(FilterBind::text(format!("%{}%", condition.value)));
             format!("{column} LIKE ?")
         }
         FilterOperator::NotContains => {
-            binds.push(format!("%{}%", condition.value));
+            binds.push(FilterBind::text(format!("%{}%", condition.value)));
             format!("{column} NOT LIKE ?")
         }
         FilterOperator::StartsWith => {
-            binds.push(format!("{}%", condition.value));
+            binds.push(FilterBind::text(format!("{}%", condition.value)));
             format!("{column} LIKE ?")
         }
         FilterOperator::NotStartsWith => {
-            binds.push(format!("{}%", condition.value));
+            binds.push(FilterBind::text(format!("{}%", condition.value)));
             format!("{column} NOT LIKE ?")
         }
         FilterOperator::EndsWith => {
-            binds.push(format!("%{}", condition.value));
+            binds.push(FilterBind::text(format!("%{}", condition.value)));
             format!("{column} LIKE ?")
         }
         FilterOperator::NotEndsWith => {
-            binds.push(format!("%{}", condition.value));
+            binds.push(FilterBind::text(format!("%{}", condition.value)));
             format!("{column} NOT LIKE ?")
         }
         FilterOperator::IsNull => format!("{column} IS NULL"),
@@ -3794,13 +4046,13 @@ fn condition_piece(condition: &FilterCondition, binds: &mut Vec<String>) -> Opti
         FilterOperator::IsEmpty => format!("({column} IS NULL OR {column} = '')"),
         FilterOperator::IsNotEmpty => format!("({column} IS NOT NULL AND {column} <> '')"),
         FilterOperator::Between => {
-            binds.push(condition.value.clone());
-            binds.push(condition.value2.clone());
+            binds.push(FilterBind::column(condition.value.clone(), numeric));
+            binds.push(FilterBind::column(condition.value2.clone(), numeric));
             format!("{column} BETWEEN ? AND ?")
         }
         FilterOperator::NotBetween => {
-            binds.push(condition.value.clone());
-            binds.push(condition.value2.clone());
+            binds.push(FilterBind::column(condition.value.clone(), numeric));
+            binds.push(FilterBind::column(condition.value2.clone(), numeric));
             format!("{column} NOT BETWEEN ? AND ?")
         }
         FilterOperator::InList => {
@@ -3809,7 +4061,11 @@ fn condition_piece(condition: &FilterCondition, binds: &mut Vec<String>) -> Opti
                 return None;
             }
             let placeholders = vec!["?"; values.len()].join(", ");
-            binds.extend(values);
+            binds.extend(
+                values
+                    .into_iter()
+                    .map(|value| FilterBind::column(value, numeric)),
+            );
             format!("{column} IN ({placeholders})")
         }
         FilterOperator::NotInList => {
@@ -3818,7 +4074,11 @@ fn condition_piece(condition: &FilterCondition, binds: &mut Vec<String>) -> Opti
                 return None;
             }
             let placeholders = vec!["?"; values.len()].join(", ");
-            binds.extend(values);
+            binds.extend(
+                values
+                    .into_iter()
+                    .map(|value| FilterBind::column(value, numeric)),
+            );
             format!("{column} NOT IN ({placeholders})")
         }
     };
@@ -3851,6 +4111,35 @@ fn is_unknown_column_text_error(error: &Error) -> bool {
 /// predates), as `map_query_error` renders it.
 fn is_unknown_table_text_error(error: &Error) -> bool {
     error.to_string().starts_with("1109 -")
+}
+
+/// Whether a catalog query failed because the server (or the logged-in account) has no usable
+/// `INFORMATION_SCHEMA`. MySQL-compatible middlewares (OceanBase, MyCat, ...) and a few restricted
+/// cloud accounts answer `1049 Unknown database 'information_schema'`, `1044 Access denied ... to
+/// database 'information_schema'` or `1109 Unknown table ... in information_schema`; every catalog
+/// read then has to use the classic `SHOW` statements (issue #91).
+fn is_information_schema_error(error: &sqlx::Error) -> bool {
+    if let sqlx::Error::Database(database_error) = error
+        && let Some(mysql_error) =
+            database_error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+        && matches!(mysql_error.number(), 1044 | 1049 | 1109)
+    {
+        return mysql_error
+            .message()
+            .to_ascii_lowercase()
+            .contains("information_schema");
+    }
+    false
+}
+
+/// The same test on an error already rendered by [`map_query_error`] (`"1049 - ..."`).
+fn is_information_schema_text_error(error: &Error) -> bool {
+    let message = error.to_string();
+    let lower = message.to_ascii_lowercase();
+    lower.contains("information_schema")
+        && ["1044 - ", "1049 - ", "1109 - "]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
 }
 
 /// Whether a MySQL-protocol middleware rejected the statement with
@@ -4252,6 +4541,9 @@ enum CellKind {
     Date,
     Time,
     Text,
+    /// A spatial column (`GEOMETRY`/`POINT`/`POLYGON`/...): MySQL sends a 4-byte SRID followed by
+    /// WKB. Decoded to WKT so the grid shows readable geometry data.
+    Geometry,
     /// DECIMAL, JSON, YEAR, BIT, SET, BLOB and the other binary/encoded types: read the raw value
     /// and keep it as UTF-8 text when it is valid, exactly like the old fallback did.
     Raw,
@@ -4299,6 +4591,8 @@ impl CellKind {
             "ENUM",
         ]) {
             Self::Text
+        } else if is(&["GEOMETRY"]) {
+            Self::Geometry
         } else {
             Self::Raw
         }
@@ -4358,6 +4652,16 @@ fn decode_cell_typed(row: &MySqlRow, index: usize, kind: CellKind) -> CellValue 
         },
         CellKind::Text => match row.try_get::<Option<String>, _>(index) {
             Ok(Some(value)) => return CellValue::Text(value),
+            Ok(None) => return CellValue::Null,
+            Err(_) => {}
+        },
+        CellKind::Geometry => match row.try_get_unchecked::<Option<Vec<u8>>, _>(index) {
+            Ok(Some(bytes)) => {
+                return match rustgrid_core::spatial::decode_mysql_geometry(&bytes) {
+                    Some(geometry) => CellValue::geometry(geometry.to_wkt(), geometry.srid),
+                    None => CellValue::Bytes(bytes),
+                };
+            }
             Ok(None) => return CellValue::Null,
             Err(_) => {}
         },
@@ -4473,15 +4777,37 @@ mod foreign_key_rule_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        CellKind, Engine, column_sql, default_order_clause, filter_clause, format_default,
-        index_sql, is_fractional_type, order_clause, parse_show_column_type, returns_result_set,
-        schema_sql, split_statements, table_options_sql, trigger_sql,
+        BoundValue, CellKind, Engine, FilterBind, column_sql, default_order_clause, filter_clause,
+        filter_clause_with, format_default, index_sql, is_fractional_type,
+        is_information_schema_text_error, order_clause, parse_show_column_type, returns_result_set,
+        schema_sql, split_statements, table_options_sql, text_statement, trigger_sql,
     };
     use rustgrid_core::{
-        CheckDef, ColumnDef, ColumnInfo, FilterCondition, FilterConjunction, FilterGroup,
+        CheckDef, ColumnDef, ColumnInfo, Error, FilterCondition, FilterConjunction, FilterGroup,
         FilterNode, FilterOperator, IndexColumnDef, IndexDef, PageRequest, SortColumn,
         TableOptions, TableSchema, TriggerDef,
     };
+
+    #[test]
+    fn recognises_a_catalog_the_account_cannot_read() {
+        for message in [
+            "1049 - Unknown database 'information_schema'",
+            "1044 - Access denied for user 'limited'@'%' to database 'information_schema'",
+            "1109 - Unknown table 'ROUTINES' in information_schema",
+        ] {
+            assert!(
+                is_information_schema_text_error(&Error::Query(message.to_string())),
+                "{message}"
+            );
+        }
+        // A denied user database is not a hidden catalog: it must keep its own error.
+        assert!(!is_information_schema_text_error(&Error::Query(
+            "1044 - Access denied for user 'limited'@'%' to database 'shop'".to_string()
+        )));
+        assert!(!is_information_schema_text_error(&Error::Query(
+            "1049 - Unknown database 'shop'".to_string()
+        )));
+    }
 
     #[test]
     fn chooses_one_decoder_from_each_column_type() {
@@ -5103,6 +5429,79 @@ mod tests {
         );
         // Without a primary key the engine's natural order is left alone.
         assert_eq!(default_order_clause(&[column("name", false)]), "");
+    }
+
+    #[test]
+    fn text_literals_are_standard_sql_strings_and_numbers() {
+        let sql = text_statement(
+            "SELECT * FROM `mca`.`media_material_tsa` WHERE `advertiser_id` = ? AND `name` = ?",
+            &[BoundValue::Numeric("34160273"), BoundValue::Text("o'ne\\x")],
+        );
+        assert_eq!(
+            sql,
+            "SELECT * FROM `mca`.`media_material_tsa` WHERE `advertiser_id` = 34160273 \
+             AND `name` = 'o''ne\\\\x'"
+        );
+        assert!(!sql.contains("_utf8mb4"));
+        assert!(!sql.contains("0x"));
+        // A non-numeric value in a numeric column stays quoted instead of becoming SQL syntax.
+        let fallback = text_statement(
+            "SELECT * FROM `t` WHERE `id` = ?",
+            &[BoundValue::Numeric("1 OR 1=1")],
+        );
+        assert_eq!(fallback, "SELECT * FROM `t` WHERE `id` = '1 OR 1=1'");
+        assert_eq!(
+            text_statement("SELECT ?", &[BoundValue::Text("")]),
+            "SELECT ''"
+        );
+    }
+
+    #[test]
+    fn filter_clause_marks_numeric_columns() {
+        let columns = [
+            ColumnInfo {
+                name: "advertiser_id".to_string(),
+                data_type: "LARGEINT(40)".to_string(),
+                nullable: false,
+                primary_key: false,
+                auto_increment: false,
+                generated: false,
+                comment: String::new(),
+            },
+            ColumnInfo {
+                name: "name".to_string(),
+                data_type: "varchar(64)".to_string(),
+                nullable: true,
+                primary_key: false,
+                auto_increment: false,
+                generated: false,
+                comment: String::new(),
+            },
+        ];
+        let filter = vec![
+            node("advertiser_id", FilterOperator::Equal, "34160273"),
+            node("name", FilterOperator::Equal, "o'ne"),
+        ];
+        let (clause, binds) = filter_clause_with(&filter, &columns);
+        assert_eq!(clause, " WHERE `advertiser_id` = ? AND `name` = ?");
+        assert_eq!(
+            binds,
+            vec![
+                FilterBind {
+                    value: "34160273".to_string(),
+                    numeric: true,
+                },
+                FilterBind {
+                    value: "o'ne".to_string(),
+                    numeric: false,
+                },
+            ]
+        );
+        // LIKE patterns stay quoted strings even on a numeric column.
+        let like = vec![node("advertiser_id", FilterOperator::Contains, "34")];
+        let (_, binds) = filter_clause_with(&like, &columns);
+        assert!(!binds[0].numeric);
+        assert_eq!(binds[0].value, "%34%");
     }
 
     #[test]

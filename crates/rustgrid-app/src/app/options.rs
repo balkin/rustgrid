@@ -1,6 +1,7 @@
 //! The Options window (设置): a separate OS window, opened from the titlebar's settings button.
 //!
-//! It hosts the 常规 page (the language selector, 启动时恢复 and 保留对象搜索), the 数据 page (where
+//! It hosts the 常规 page (the language selector, 启动时恢复 — which includes the main window's
+//! size, position and maximized state — and 保留对象搜索), the 数据 page (where
 //! connections, queries, backups and the session are stored), the 编辑器 page, which configures the
 //! SQL editor (a live preview, font family, font size, the Ctrl + wheel zoom, and the line-number /
 //! word-wrap toggles), the 快捷键 page (the query editor's 运行 / 运行已选 keystrokes), the 表格

@@ -19,7 +19,7 @@ use gpui::{
 };
 use rustgrid_config::{
     AppSettings, ConfigStore, ConnectionGroup, DEFAULT_EDITOR_FONT_SIZE, FieldLayout, GroupEntry,
-    LanguageSetting, ThemeSetting, UpdateSource,
+    LanguageSetting, ThemeSetting, UpdateSource, WindowGeometry,
 };
 use rustgrid_core::{
     AccountKind, BackupObjectKind, CellValue, CollectionDefinition, ColumnInfo, Connection,
@@ -1838,6 +1838,10 @@ struct TreePane {
     /// The active search query (already folded by [`tree_search_query`]), so group rows can tell
     /// whether their own path matches instead of only surviving as the branch to a match.
     search_query: Option<String>,
+    /// Branch expansion overrides recorded while the search filters the tree, keyed by row id.
+    /// A search keeps matching branches open by default; toggling one records the user's choice
+    /// here until the query changes, without touching the persisted tree expansion.
+    search_expansion: BTreeMap<String, bool>,
     /// Bumped by every keyboard move; the deferred app-wide refresh runs only for the latest.
     nav_generation: u64,
 }
@@ -2705,6 +2709,12 @@ pub struct AppView {
     form: Option<ConnectionForm>,
     editing: Option<usize>,
     test_status: TestStatus,
+    /// Abort handle of the tokio task running the current 测试连接 / 保存并连接 attempt, so the
+    /// footer's 停止 button can cancel a hanging connect immediately.
+    test_abort: Option<tokio::task::AbortHandle>,
+    /// Bumped whenever a connect attempt starts, stops or the form resets. A completion from an
+    /// older attempt is ignored instead of overwriting the current status or adding a connection.
+    test_generation: u64,
     context_menu: Option<ContextMenu>,
     /// The target the cached `context_menu_view` was built for, so opening another target rebuilds
     /// it even if the old entity was not dismissed yet.
@@ -2735,6 +2745,10 @@ pub struct AppView {
     /// The connection tree's search text and its field. Typing filters the tree to matching
     /// connections, databases, schemas and tables (see `sidebar::snapshot_connections`).
     tree_search: String,
+    /// Branch expansion choices the user made while the tree search box filters the tree, keyed
+    /// by row id. Search matches open by default; toggling a branch records an override here and
+    /// clearing/changing the query drops them, so the saved tree expansion is never mutated.
+    tree_search_expansion: BTreeMap<String, bool>,
     tree_search_input: Entity<TextInput>,
     main_tab: MainTab,
     db_dialog: Option<DbDialog>,
@@ -2827,9 +2841,13 @@ pub struct AppView {
     shortcuts: BTreeMap<String, Vec<String>>,
     /// Keep the object search when switching tabs or databases (Options → General).
     preserve_object_search: bool,
-    /// Restore the previous session at startup: connections, query tabs, open databases and table
-    /// tabs (Options → General, 启动时恢复). Read once at startup, like the settings themselves.
+    /// Restore the previous session at startup: connections, query tabs, open databases, table
+    /// tabs and the main window's size, position and maximized state (Options → General, 启动时恢复).
+    /// With it off the app starts clean with the default centered window.
     restore_session: bool,
+    /// The main window's latest geometry, updated on resize/move/maximize and persisted on close
+    /// while `restore_session` is on.
+    window_geometry: Option<WindowGeometry>,
     /// Open connections, databases, tables and the other tree/list objects with a single click
     /// (Options → General, 单击模式; off means double-click, the default).
     single_click_open: bool,
@@ -3235,6 +3253,10 @@ pub struct AppView {
     object_privileges: Option<Entity<privilege_manager::PrivilegeManager>>,
     /// The OS window hosting the 对象权限 manager, if open.
     object_privileges_window: Option<WindowHandle<gpui_kit::component::Root>>,
+    /// The open extension-management window's entity, if any.
+    extension_manager: Option<Entity<extension_manager::ExtensionManager>>,
+    /// The OS window hosting the extension-management window, if open.
+    extension_window: Option<WindowHandle<gpui_kit::component::Root>>,
     /// The OS window hosting the Backup/Restore UI, if open.
     backup_window: Option<WindowHandle<gpui_kit::component::Root>>,
     /// The open export wizard, if any.
@@ -3273,9 +3295,11 @@ mod design_view;
 mod dialogs;
 mod dump;
 mod export;
+mod extension_manager;
 mod file_dialog;
 mod file_drop;
 mod form;
+mod geometry_preview;
 mod grid;
 mod grid_cell;
 mod grid_commit;
@@ -3321,6 +3345,7 @@ mod user_create;
 mod view;
 mod view_view;
 mod widgets;
+mod window_geometry;
 mod workspace;
 
 use info_pane::{InfoPane, SidebarHost};
@@ -3439,6 +3464,16 @@ pub(crate) fn load_startup_settings(config: &ConfigStore) -> AppSettings {
         let _ = config.save_settings(&settings);
     }
     settings
+}
+
+/// The main window's opening bounds and target display: the remembered geometry when it is still
+/// visible, else the default centered window. Called before the window opens.
+pub(crate) fn startup_window_location(
+    remember: bool,
+    saved: Option<WindowGeometry>,
+    cx: &App,
+) -> (WindowBounds, Option<gpui::DisplayId>) {
+    window_geometry::startup_window_location(remember, saved, cx)
 }
 
 impl AppView {
@@ -3562,6 +3597,7 @@ impl AppView {
         .detach();
         cx.on_app_quit(|view, cx| {
             view.save_session_now(cx);
+            view.persist_main_window_close(None);
             async {}
         })
         .detach();
@@ -3761,6 +3797,8 @@ impl AppView {
             form: None,
             editing: None,
             test_status: TestStatus::Idle,
+            test_abort: None,
+            test_generation: 0,
             context_menu: None,
             context_menu_key: None,
             context_menu_view: None,
@@ -3832,6 +3870,11 @@ impl AppView {
             shortcuts: settings.shortcuts.clone(),
             preserve_object_search: settings.preserve_object_search,
             restore_session: settings.restore_session,
+            window_geometry: if restore_session {
+                settings.window_geometry
+            } else {
+                None
+            },
             single_click_open: settings.single_click_open,
             max_statements_per_run: settings.max_statements_per_run,
             stop_on_error: settings.stop_on_error,
@@ -3877,6 +3920,7 @@ impl AppView {
                 })
             },
             tree_search: String::new(),
+            tree_search_expansion: BTreeMap::new(),
             tree_search_input: {
                 let weak = app.clone();
                 cx.new(move |cx| {
@@ -4166,6 +4210,8 @@ impl AppView {
             create_user_focus: cx.focus_handle(),
             object_privileges: None,
             object_privileges_window: None,
+            extension_manager: None,
+            extension_window: None,
             backup_window: None,
             export_wizard: None,
             export_choice: None,
@@ -4302,6 +4348,9 @@ impl AppView {
             input.update(cx, |input, cx| {
                 input.set_placeholder(t!("backup.object_search").to_string(), cx);
             });
+        }
+        if let Some(manager) = self.extension_manager.as_ref() {
+            manager.update(cx, |manager, cx| manager.retranslate(cx));
         }
     }
 
@@ -4468,6 +4517,11 @@ impl AppView {
             max_statements_per_run: self.max_statements_per_run,
             stop_on_error: self.stop_on_error,
             update_source: self.update_source,
+            window_geometry: if self.restore_session {
+                self.window_geometry
+            } else {
+                None
+            },
         }) {
             // Preferences failing to persist is not worth a modal; note it in the log line only.
             let _ = error;
@@ -4927,6 +4981,8 @@ impl AppView {
         // while it is active an opened database's tables are read even when that database is
         // collapsed (a hit expands it), so those are hashed then too.
         self.tree_search.hash(&mut hasher);
+        // Search-local branch expand/collapse choices change what the filtered tree shows.
+        self.tree_search_expansion.hash(&mut hasher);
         let searching = !self.tree_search.trim().is_empty();
         // Environment colours change the tree node/subtree backgrounds, so a colour edit must
         // invalidate the cached tree even when nothing else about the connection changed.
@@ -4959,6 +5015,8 @@ impl AppView {
                         database.name.hash(&mut hasher);
                         database.opened.hash(&mut hasher);
                         database.expanded.hash(&mut hasher);
+                        database.opened_schemas.hash(&mut hasher);
+                        database.expanded_schemas.hash(&mut hasher);
                         for category in Category::ALL {
                             database.categories.get(category).hash(&mut hasher);
                         }
@@ -5195,6 +5253,9 @@ impl AppView {
             design.update(cx, |design, cx| design.set_theme(theme, cx));
         }
         if let Some(manager) = self.object_privileges.as_ref() {
+            manager.update(cx, |manager, cx| manager.set_theme(theme, cx));
+        }
+        if let Some(manager) = self.extension_manager.as_ref() {
             manager.update(cx, |manager, cx| manager.set_theme(theme, cx));
         }
         for combo in [
@@ -5644,8 +5705,10 @@ impl Render for AppView {
         // keep its initial rows-per-column. Observe bounds and force a follow-up frame so the
         // count is recomputed from the freshly measured scroll viewport.
         if self.window_bounds_subscription.is_none() {
+            self.capture_window_geometry(window);
             self.window_bounds_subscription =
                 Some(cx.observe_window_bounds(window, |this, window, cx| {
+                    this.capture_window_geometry(window);
                     // The cached object pane / grids don't re-render on their own when the
                     // viewport changes, so notify them (the pane's rows-per-column and the
                     // grids' scrollbar extents depend on it).
